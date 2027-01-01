@@ -8,6 +8,11 @@ name: Firmware analysis
 #
 # See README.md for the split between what this repo computes and what the
 # Cyanide-terminus tools compute.
+#
+# The jobs run on macos-26-intel rather than the arm64 image: GitHub reports
+# "capacity constraints" for macOS arm64, and nothing here is architecture
+# bound - the decoders are portable Python and the firmware is read over HTTP.
+# An Intel runner starts sooner and finishes the same work.
 
 on:
   workflow_dispatch:
@@ -67,7 +72,7 @@ jobs:
 
   analyse:
     needs: plan
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -92,7 +97,13 @@ jobs:
           python-version: "3.12"
 
       - name: Install lzfse and capstone
-        run: python -m pip install --upgrade pip lzfse capstone
+        run: |
+          set -eu
+          python -m pip install --upgrade pip capstone
+          # Wheels exist for the common platform/version pairs; when one is
+          # missing, build the decoder from the sdist, which bundles Apple's
+          # lzfse sources. Nothing here needs an arm64 host.
+          python -m pip install lzfse || python -m pip install --no-binary :all: lzfse
 
       - name: Fetch and decode the firmware members
         env:
@@ -166,7 +177,7 @@ jobs:
   # and have the runner unpack it" path - the file never has to be decoded on
   # the machine that holds it.
   uploaded:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -183,7 +194,13 @@ jobs:
           python-version: "3.12"
 
       - name: Install lzfse and capstone
-        run: python -m pip install --upgrade pip lzfse capstone
+        run: |
+          set -eu
+          python -m pip install --upgrade pip capstone
+          # Wheels exist for the common platform/version pairs; when one is
+          # missing, build the decoder from the sdist, which bundles Apple's
+          # lzfse sources. Nothing here needs an arm64 host.
+          python -m pip install lzfse || python -m pip install --no-binary :all: lzfse
 
       - name: Analyse inputs/
         run: |

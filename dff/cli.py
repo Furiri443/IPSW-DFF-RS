@@ -62,19 +62,21 @@ def resolve_url(machine, build, explicit_tools):
     if build not in firmwares:
         raise SystemExit(f"{build} is not published for {machine}: "
                          f"known builds {', '.join(sorted(firmwares))}")
-    return firmwares[build]
+    # {build: {"url": ..., "identifier": ..., "version": ...}}
+    entry = firmwares[build]
+    return entry["url"] if isinstance(entry, dict) else str(entry)
 
 
 def cmd_fetch(args):
     url = args.url or resolve_url(args.machine, args.build, args.tools)
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    slicer = pathlib.Path(args.tools) / "sptm" / "slicer.py"
+    slicer_py = pathlib.Path(args.tools) / "sptm" / "slicer.py"
     im4p = pathlib.Path(args.tools) / "sptm" / "im4p.py"
 
     for member in args.member:
         target = out / pathlib.Path(member).name
-        run(slicer, "extract", url, member, "-o", target)
+        run(slicer_py, "extract", url, member, "-o", target)
         if target.suffix == ".im4p":
             decoded = target.with_suffix(".bin")
             run(im4p, "decode", target, "-o", decoded)
@@ -91,20 +93,30 @@ def cmd_corpus(args):
     members = list(MEMBERS)
     if args.devicetree:
         members.append(DEVICE_TREE + args.devicetree + ".im4p")
-    slicer = pathlib.Path(args.tools) / "sptm" / "slicer.py"
+    slicer_py = pathlib.Path(args.tools) / "sptm" / "slicer.py"
     im4p = pathlib.Path(args.tools) / "sptm" / "im4p.py"
 
+    # Read the zip central directory once and check what the build actually
+    # ships before extracting anything. A member that is genuinely absent
+    # (24A5390f has no TXM) is a note; a member that is there but fails to come
+    # out is an error, and must not be mistaken for one of the former.
+    import slicer as slicer_api
+    reader = slicer_api.open_source(url)
+    available = {entry.name: entry for entry in slicer_api.read_central_directory(reader)}
+
+    produced = 0
     for member in members:
         target = out / pathlib.Path(member).name
-        try:
-            run(slicer, "extract", url, member, "-o", target)
-        except subprocess.CalledProcessError:
-            # The TXM member does not exist on every build (24A5390f ships
-            # none), so a missing optional member is a note, not a failure.
-            print(f"note: {member} is not in this IPSW")
+        if member not in available:
+            print(f"note: {args.build} does not ship {member}")
             continue
+        run(slicer_py, "extract", url, member, "-o", target)
         if target.suffix == ".im4p":
             run(im4p, "decode", target, "-o", target.with_suffix(".bin"))
+        produced += 1
+
+    if not produced:
+        raise SystemExit(f"no member of {args.build} could be extracted")
     return 0
 
 
