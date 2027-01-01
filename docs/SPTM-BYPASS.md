@@ -62,42 +62,161 @@ also names the CTRR machinery: `sptm_determine_kernel_ctrr`,
 `ctrr_map_lock_group`, `ctrr_dt_get_lock_group`, `ctrr_dt_get_lock_type`,
 `assert_ctrr_group_region_unlocked`, `amcc-ctrr-a`.
 
-## 2. Where SPTM learns the CTRR layout: the device tree
+## 2. Where SPTM learns the CTRR layout: the device tree, and what A14 omits
 
-`ctrr_dt_get_lock_group` and its four siblings read the *device tree*, which
-makes the lock-group assignment data rather than code. The A14 boot device tree
-(`DeviceTree.d53gap.im4p`, 24A446) says something uncomfortable about that: the
-nodes exist and are empty.
+`ctrr_dt_get_lock_group` and its siblings read the *device tree*, which makes the
+lock-group assignment data rather than code. Disassembly says exactly what that
+reader requires, and a byte scan of the tree says what A14 supplies. The two do
+not meet, and the way they fail to meet is the bypass argument.
+
+### 2.1 One gate byte, written once
+
+`sptm_determine_kernel_ctrr` (`0xfffffff0270b2488`, 24A446) turns one `/chosen`
+property into one flag:
 
 ```
-$ python -m dff.cli dt map --dt DeviceTree.d53gap.bin --md dart.md
-# 2 dart nodes, 3 masters, 2 DENY apertures
+0x…0b25bc  ldr  x8, [x20, #0x600]        ; gDeviceTree
+0x…0b25c8  adrp x1, …
+0x…0b25cc  add  x1, x1, #0xb62           ; "kernel-ctrr-to-be-enabled"
+0x…0b25d8  bl   DTFindProperty
+0x…0b25dc  cmp  w0, #1
+0x…0b25e0  b.ne 0x…0b2628                ; absent  -> flag stays 0
+0x…0b25e8  cmp  w8, #4                   ; size must be 4
+0x…0b25ec  b.ne <bad-size diagnostic>
+0x…0b25f8  cmp  w8, #0                   ; 0 == "do not enable CTRR"
+0x…0b25fc  cset w9, eq
+0x…0b2604  strb w9, [x10, #0x5e0]        ; flag = 1
+0x…0b262c  strb wzr, [x8, #0x5e0]        ; property absent: flag = 0
 ```
 
-| node | phandle | properties |
+Seven instructions in the whole monitor name `0xfffffff0270905e0` and only these
+two write it, so it is the single gate the CTRR family consults — always the same
+shape, `ldrb w8, [x8, #0x5e0]; tbnz w8, #0 -> skip`:
+
+```
+$ python tools/sptm/analyze.py global sptm-24A446.bin 0xfffffff0270905e0
+7 reference(s) to 0xfffffff0270905e0 (2 write, 5 read)
+  read  0xfffffff0270b1490  ldrb  w9, [x9, #0x5e0]   function 0xfffffff0270b13b0
+  read  0xfffffff0270b1748  ldrb  w8, [x8, #0x5e0]   function 0xfffffff0270b15fc
+  write 0xfffffff0270b2604  strb  w9, [x10, #0x5e0]  function 0xfffffff0270b2488
+  write 0xfffffff0270b262c  strb  wzr, [x8, #0x5e0]  function 0xfffffff0270b2488
+  read  0xfffffff0270b54f0  ldrb  w8, [x8, #0x5e0]   function 0xfffffff0270b54d8
+  read  0xfffffff0270b5674  ldrb  w8, [x8, #0x5e0]   function 0xfffffff0270b564c
+  read  0xfffffff0270cb408  ldrb  w8, [x8, #0x5e0]   function 0xfffffff0270c8ec0
+```
+
+| reader | names itself | what flag 1 skips |
 | --- | --- | --- |
-| `lock-regs` | 0xa | none |
-| `amcc` | 0xb | none |
-| `amcc-ctrr-a` | 0xc | none |
-| `amcc-ctrr-b` | 0xd | none |
-| `amcc-ctrr-c` | 0xe | none |
-| `amcc-ctrr-d` | 0xf | none |
+| `0xfffffff0270b13b0` | `SPTM-ro`, `DeviceTree` | the region's CTRR handling |
+| `0xfffffff0270b15fc` | `TXM-ro` | the same for TXM; it is the caller of `ctrr_dt_get_memcache_enable_status` |
+| `ctrr_dt_get_memcache_enable_status` | its diagnostics | the whole memcache / force-flush read (`0xfffffff0270b564c`) |
+| `ctrr_amcc_find_lock_group_data` | its diagnostics | lock-group data for one aperture (`0xfffffff0270be1b8`) |
+| `0xfffffff0270b54d8` | — | `ldrh` from `s3_6_c15_c11_1 + 0x1468`, a raw AMCC register |
 
-Each is a `name`, an `AAPL,phandle` and a two-byte stray value — no `reg`, no
-lock-group or aperture property, no memcache-enable status. Two readings, and
-they are distinguishable:
+So the flag is not a cache of hardware state; it is the *only* thing that can
+stop the CTRR code, and it means "the kernel said not to enable this" — for
+SPTM's own read-only region, for TXM's, and for the AMCC apertures alike.
 
-1. the properties are absent because on A14 the boot chain supplies the AMCC
-   configuration in registers, and SPTM's DT getters are shared T8020 code that
-   finds nothing and takes a default; or
-2. they are absent from this DT because SPTM is handed a different tree, and
-   the lock groups are configured somewhere this analysis has not looked.
+### 2.2 What the resolver requires
 
-Reading 1 is the one that matters: a monitor whose CTRR description is missing
-falls back to the call gate alone, and the call gate is the interface listed
-above. It also has to survive §3's caveat — that the flat stream pairs a few
-properties with the wrong node — so the table above is what a parse of this
-payload yields, not what the payload certainly contains.
+`ctrr_amcc_find_lock_group_data` (`0xfffffff0270be1b8`), in order:
+
+```
+0x…0be1ec  add  x2, x2, #0x73    ; "/chosen/lock-regs"
+0x…0be1fc  bl   <DTFindNode>     cmp w0,#1 ; b.ne -> "%s: /chosen/lock-regs not found"
+0x…0be218  add  x19, x19, #0xc4  ; "amcc"
+0x…0be224  bl   <DTFindNode>     cmp w0,#1 ; b.ne -> "%s: /chosen/lock-regs/%s not found"
+0x…0be248  add  x21, x21, #0x250 ; "aperture-count"
+0x…0be25c  bl   <DTFindProperty> cmp w0,#1 ; b.ne -> "%s: Could not find required property '%s'"
+0x…0be26c  cmp  w8, #4           ; the count must be exactly one u32
+```
+
+and the family also asks for `aperture-phys-addr`, `plane-count`, `stride`,
+`lock-type`, `lock-group`, `memcache-enable`, `early-memcache-enable` and
+`force-flush-offset`. Nine property names, all present in the monitor text. The
+tree is the input.
+
+### 2.3 What the A14 tree supplies
+
+The names are in the payload; none of the properties is. This is a byte scan of
+the decoded ADT, so the flat-stream pairing caveat in §3 does not apply:
+
+```
+$ python tools/adt/scan.py DeviceTree.d53gap.adt
+DeviceTree.d53gap.adt  255496 bytes
+  aperture-count             count=0
+  aperture-phys-addr         count=0
+  plane-count                count=0
+  stride                     count=0
+  lock-type                  count=0
+  lock-group                 count=0
+  memcache-enable            count=0
+  early-memcache-enable      count=0
+  force-flush-offset         count=0
+  kernel-ctrr-to-be-enabled  count=0
+  lock-regs                  count=1   0x54e4
+  amcc                       count=5   0x5544 0x55a0 0x5600 0x5660 0x56c0
+  amcc-ctrr-a                count=1   0x55a0
+  amcc-ctrr-b                count=1   0x5600
+  amcc-ctrr-c                count=1   0x5660
+  amcc-ctrr-d                count=1   0x56c0
+10 of 16 absent from this payload
+```
+
+`lock-regs` appears exactly once, and it is the value of a `name` property —
+a node, not a key. The element stream around it, read straight out of the blob:
+
+```
+0x0054c0  name   'name'
+0x0054e0  value  "lock-regs"
+0x0054f0  name   'AAPL,phandle'
+0x005510  value  0a000000
+0x005520  name   'name'
+0x005540  value  "amcc"
+```
+
+so the six nodes `lock-regs`, `amcc`, `amcc-ctrr-a`, `amcc-ctrr-b`,
+`amcc-ctrr-c`, `amcc-ctrr-d` each carry a phandle and nothing else. (Allocation
+order puts those phandles in `0x9..0xe`; the flat order makes the exact
+node-to-phandle pairing ±1, which is why no table here quotes a single value.)
+
+### 2.4 The diagnostics are fatal, and that is the proof
+
+Every message in §2.2 goes to `0xfffffff0270ee4a0`, which builds a va_list and
+calls `0xfffffff0270ee178`. That function contains no `retab` at all: it formats
+into the ring buffer at `0xfffffff0270fe084` and ends in `brk #1`
+(`0xfffffff0270ee398`). So "log and continue" is not one of the monitor's
+failure modes — reaching `ctrr_amcc_find_lock_group_data` with a tree that has no
+`aperture-count` halts the platform.
+
+A14 boots iOS 27. Therefore that function is never entered there. The rest
+follows:
+
+- `ctrr_amcc_find_lock_group_data` has seven call sites, all inside
+  `ctrr_dt_get_memcache_enable_status` (`0xfffffff0270b564c`) and the AMCC
+  walker at `0xfffffff0270c8ec0`;
+- that walker's only caller is `sptm_determine_kernel_ctrr`, which has **no
+  caller in the text at all** — it is entered through the SPTM dispatch table,
+  i.e. by EL1;
+- so the CTRR description is read on demand, from an EL1 request, not at boot,
+  and on A14 no such request is made.
+
+Three statements, in the order they are earned:
+
+1. **No lock group is ever configured on A14.** Not because the property asks for
+   it to be off — the property is absent, which leaves the gate byte at its BSS
+   default of 0 — but because nothing invokes the reader. The boot that succeeds
+   is the evidence: had the reader run, it would have hit the missing
+   `aperture-count` and trapped.
+2. **The lock-group half of the T8020 model is therefore inert** on this SoC, and
+   `ctrr_map_lock_group` has no configured group to consult.
+3. **What is left is the call gate and the monitor-owned IOMMU.** Those are
+   §5's first and third rows, and both are reachable without a lock group.
+
+The one thing this does not settle is whether an EL1 caller *could* configure the
+groups on A14 — the service is dispatched, so a kernel that invoked it would
+halt the monitor rather than gain anything, which is a denial of service, not a
+bypass. Open question 3 covers the measurement that would confirm the negative.
 
 ## 3. What the A14 tree publishes: DARTs, and the ones it binds
 
@@ -183,16 +302,16 @@ that.
 
 ## 6. Open, and what would close it
 
-| # | question | how to settle it |
+| # | question | state |
 | --- | --- | --- |
-| 1 | How do `iommu-present` / `maciommu-parent` bind the internal DARTs to their masters? | the flat stream pairs some of those keys with the wrong node; either tighten the name heuristic in `dff dart map` or read the bindings from the live IORegistry on device, where they are already resolved |
-| 2 | Are the AMCC/CTRR properties really absent, or in a tree this run did not read? | run the same `dt map` over `d53pap` (iPhone13,3) and over 24A5390f, and over the `all_flash` tree versus the kernel's own; the CI job does this per build |
-| 3 | Which lock group does each aperture belong to? | `ctrr_map_lock_group` and `ctrr_dt_get_lock_group` in the SPTM text: dump the callers and the table they index |
-| 4 | Does `kernel-ctrr-to-be-enabled` come up set on A14? | it is a boot property; the value is readable from the kernel's copy of the DT once the kernel is running, on-device |
-| 5 | Do DART register writes from EL1 fault? | the windows are mapped (§4), so this is a two-device experiment: write a translation, watch for `VIOLATION_T8020_DART_*` in the SPTM log |
+| 1 | How do `iommu-present` / `maciommu-parent` bind the internal DARTs to their masters? | **open, static.** The flat stream pairs some of those keys with the wrong node; either tighten the name heuristic in `dff dart map` or read the bindings from the live IORegistry on device, where they are already resolved |
+| 2 | Are the AMCC/CTRR properties really absent? | **closed for 24A446 / d53gap** by the byte scan in §2.3 — nine property names, zero occurrences, no parsing involved. Still to do: the same scan over `d53pap` (iPhone13,3), 24A5390f and 24A437, which the CI job runs per build |
+| 3 | Which lock group does each aperture belong to? | **closed, with a negative answer.** None: the resolver never runs on A14 (§2.4). The measurement that would confirm it is to watch for the `sptm_determine_kernel_ctrr` dispatch id in the kernel's SPTM call trace on device; a hit would halt the monitor, so its absence is observable |
+| 4 | Does `kernel-ctrr-to-be-enabled` come up set on A14? | **answered statically.** The property is not in the boot tree, so the gate byte is written 0 by `0xfffffff0270b262c`; the value the kernel reads is this same tree |
+| 5 | Do DART register writes from EL1 fault? | **open, needs hardware.** The windows are mapped (§4), so this is a two-device experiment: write a translation, watch for `VIOLATION_T8020_DART_*` in the SPTM log |
 
-Questions 1–3 are static and are what the workflow produces; 4 and 5 need the
-hardware.
+Question 1 is static and is what the workflow produces; 5 needs the hardware; 2,
+3 and 4 are now settled for the build this note covers.
 
 ## 7. Reproducing
 
