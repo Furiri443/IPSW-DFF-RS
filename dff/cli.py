@@ -143,8 +143,10 @@ def cmd_dt_map(args):
 
 def cmd_sptm_model(args):
     tools(args.tools)
+    import analyze
     import el2_model
-    model = el2_model.build_model(args.macho)
+    macho = analyze.MachO(analyze.load_bytes(args.macho))
+    model = el2_model.build_model(macho)
     text = json.dumps(model, indent=2, sort_keys=True)
     if args.json:
         pathlib.Path(args.json).parent.mkdir(parents=True, exist_ok=True)
