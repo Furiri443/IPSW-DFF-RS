@@ -1,0 +1,13 @@
+# Decoded firmware never belongs in git; a clean checkout is what CI starts from.
+out/
+*.bin
+*.im4p
+*.ipsw
+*.adt
+__pycache__/
+*.pyc
+
+# inputs/ is the exception: it is the drop box for files that should be analysed,
+# so keep the directory but not what has been put in it.
+inputs/*
+!inputs/.gitkeep

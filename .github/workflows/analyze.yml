@@ -1,0 +1,223 @@
+name: Firmware analysis
+
+# Decodes Apple firmware members on a macOS runner and publishes what comes out.
+# Only the members named are transferred (HTTP range requests into the IPSW), so
+# a run costs a few hundred kilobytes per build and a couple of minutes, and the
+# decoded Mach-O, the SPTM model, the device-tree DART graph and the reports are
+# kept as artifacts instead of on anyone's disk.
+#
+# See README.md for the split between what this repo computes and what the
+# Cyanide-terminus tools compute.
+
+on:
+  workflow_dispatch:
+    inputs:
+      machine:
+        description: ProductType to resolve IPSWs for
+        default: iPhone13,2
+        required: false
+      builds:
+        description: Space-separated build ids
+        default: 24A5390f 24A446
+        required: false
+      devicetree:
+        description: DeviceTree variant (d53gap for iPhone13,2 / d53pap for 13,3)
+        default: d53gap
+        required: false
+  push:
+    branches: ["*"]
+    paths-ignore: [".gitignore", "docs/**", "README.md"]
+  schedule:
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+  CYANIDE_REPO: Furiri443/Cyanide-terminus
+  CYANIDE_REF: main
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+      machine: ${{ steps.matrix.outputs.machine }}
+      devicetree: ${{ steps.matrix.outputs.devicetree }}
+    steps:
+      - id: matrix
+        env:
+          MACHINE: ${{ inputs.machine || 'iPhone13,2' }}
+          BUILDS: ${{ inputs.builds || '24A5390f 24A446' }}
+          DEVICETREE: ${{ inputs.devicetree || 'd53gap' }}
+        run: |
+          set -eu
+          # A JSON array for strategy.matrix, built from the space-separated input.
+          value=$(printf '%s' "$BUILDS" | tr ' ' '\n' | grep -v '^$' \
+            | python3 -c 'import json,sys;print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+          echo "machine=$MACHINE" >> "$GITHUB_OUTPUT"
+          echo "devicetree=$DEVICETREE" >> "$GITHUB_OUTPUT"
+          echo "builds: $value"
+
+  analyse:
+    needs: plan
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: ${{ needs.plan.outputs.machine }} ${{ matrix.build }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out the decoder tools
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CYANIDE_REPO }}
+          ref: ${{ env.CYANIDE_REF }}
+          path: cyanide
+          # tools/ is tracked; the fork's submodules are not needed to read
+          # firmware and cost a minute to fetch.
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lzfse and capstone
+        run: python -m pip install --upgrade pip lzfse capstone
+
+      - name: Fetch and decode the firmware members
+        env:
+          MACHINE: ${{ needs.plan.outputs.machine }}
+          BUILD: ${{ matrix.build }}
+          DEVICETREE: ${{ needs.plan.outputs.devicetree }}
+        run: |
+          set -eu
+          export CYANIDE_TOOLS="$PWD/cyanide/tools"
+          python -m dff.cli ipsw corpus --machine "$MACHINE" --build "$BUILD" \
+            --devicetree "$DEVICETREE" -o "out/$BUILD"
+
+      - name: Map the DART / IOMMU graph
+        env:
+          BUILD: ${{ matrix.build }}
+        run: |
+          set -eu
+          export CYANIDE_TOOLS="$PWD/cyanide/tools"
+          dt=$(ls "out/$BUILD"/DeviceTree.*.bin 2>/dev/null | head -1 || true)
+          if [ -z "$dt" ]; then
+            echo "note: this build ships no device tree member; skipping"
+            exit 0
+          fi
+          python -m dff.cli dt map --dt "$dt" \
+            --md "out/$BUILD/dart.md" --json "out/$BUILD/dart.json" --quiet
+
+      - name: Derive the SPTM model
+        env:
+          BUILD: ${{ matrix.build }}
+        run: |
+          set -eu
+          export CYANIDE_TOOLS="$PWD/cyanide/tools"
+          bin=$(ls "out/$BUILD"/sptm.*.release.bin 2>/dev/null | head -1 || true)
+          if [ -z "$bin" ]; then
+            echo "note: this build ships no SPTM release member; skipping"
+            exit 0
+          fi
+          python -m dff.cli sptm model --macho "$bin" \
+            --json "out/$BUILD/sptm-model.json" > /dev/null
+          # Compare against the model recorded in the tools repo, so a changed
+          # monitor shows up as drift instead of as a silently new corpus.
+          recorded="cyanide/tools/sptm/el2-model-${BUILD}.json"
+          if [ -f "$recorded" ]; then
+            python cyanide/tools/sptm/el2_model.py check "$bin" "$recorded" \
+              || echo "::warning title=SPTM model drift::${BUILD} no longer matches ${recorded}"
+          else
+            echo "note: no recorded model for ${BUILD}; this run is the record"
+          fi
+
+      - name: List the violation surface
+        env:
+          BUILD: ${{ matrix.build }}
+        run: |
+          set -eu
+          bin=$(ls "out/$BUILD"/sptm.*.release.bin 2>/dev/null | head -1 || true)
+          [ -n "$bin" ] || exit 0
+          python cyanide/tools/sptm/analyze.py strings "$bin" \
+            | grep -E 'VIOLATION_|ctrr_|CTRR|SPTM_DISPATCH_TABLE' \
+            > "out/$BUILD/monitor-strings.txt" || true
+          wc -l < "out/$BUILD/monitor-strings.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ needs.plan.outputs.machine }}-${{ matrix.build }}
+          path: out/${{ matrix.build }}
+          if-no-files-found: warn
+
+  # Anything dropped into inputs/ is analysed as it is: a full IPSW, a bare
+  # IM4P, a decoded Mach-O or a device-tree payload. This is the "push a binary
+  # and have the runner unpack it" path - the file never has to be decoded on
+  # the machine that holds it.
+  uploaded:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CYANIDE_REPO }}
+          ref: ${{ env.CYANIDE_REF }}
+          path: cyanide
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lzfse and capstone
+        run: python -m pip install --upgrade pip lzfse capstone
+
+      - name: Analyse inputs/
+        run: |
+          set -eu
+          export CYANIDE_TOOLS="$PWD/cyanide/tools"
+          shopt -s nullglob
+          files=(inputs/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "inputs/ is empty"
+            exit 0
+          fi
+          mkdir -p out/inputs
+          for path in "${files[@]}"; do
+            name=$(basename "$path")
+            echo "== $name"
+            case "$name" in
+              *.im4p)
+                python cyanide/tools/sptm/im4p.py info "$path" | tee "out/inputs/$name.info"
+                python cyanide/tools/sptm/im4p.py decode "$path" -o "out/inputs/$name.bin"
+                ;;
+              *.adt)
+                python -m dff.cli dt map --dt "$path" \
+                  --md "out/inputs/$name.dart.md" --json "out/inputs/$name.dart.json" --quiet
+                ;;
+              *)
+                python cyanide/tools/sptm/analyze.py report "$path" \
+                  > "out/inputs/$name.report.txt" 2>&1 || cat "out/inputs/$name.report.txt"
+                ;;
+            esac
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inputs-analysis
+          path: out/inputs
+          if-no-files-found: ignore
