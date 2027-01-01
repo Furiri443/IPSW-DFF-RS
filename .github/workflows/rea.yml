@@ -1,15 +1,21 @@
-# Decompile the monitor where an engine can open it.
+# Decompile the monitor where an engine can actually open it.
 #
 # `dff/rea.py` traces the strings SPTM uses to name its own lock machinery and
-# decompiles the functions that reference them. That work needs a Mach-O
-# disassembler, and the workspace host is Windows, where none of REA's engines
-# will open an arm64 Mach-O: the native inspector is macOS-only, the Ghidra
-# provider there accepts PE, and Hopper does not run. A macOS runner has the
-# same corpus this repo already decodes, so the decompilation happens there and
-# comes back as an artifact.
+# decompiles the functions that reference them. That needs a Mach-O
+# disassembler with a working native decompiler, and the options were checked
+# rather than assumed:
+#
+#   * this workspace's host is Windows, where REA's Ghidra provider takes PE and
+#     raw 6502 only - an arm64 Mach-O, and even a raw arm64 section, are both
+#     rejected with target_format_unsupported;
+#   * macOS runners find and start Ghidra but not its decompiler: the 12.1.4
+#     release zip ships Ghidra/Features/Decompiler/os/{linux_x86_64,win_x86_64}
+#     and no Mac build at all, and REA does not build one;
+#   * Linux runners have linux_x86_64/decompile in the same zip, so that is
+#     where this runs.
 #
 # Manual only: it downloads a 540 MB Ghidra and analyses a whole __text, which
-# is not worth doing on every push.
+# is not worth repeating on every push.
 name: Monitor decompilation
 
 on:
@@ -40,9 +46,7 @@ env:
 
 jobs:
   decompile:
-    # The Intel image: Ghidra ships a macOS x86_64 launcher, nothing here
-    # installs Homebrew formulae, and the queue is shorter than arm64's.
-    runs-on: macos-26-intel
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -58,6 +62,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
 
       - run: |
           set -eu
@@ -80,26 +89,12 @@ jobs:
           cache="$RUNNER_TOOL_CACHE/ghidra"
           mkdir -p "$cache"
           url="https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_${GHIDRA_VERSION}_build/ghidra_${GHIDRA_VERSION}_PUBLIC_${GHIDRA_BUILD}.zip"
-          if [ ! -d "$cache/ghidra_${GHIDRA_VERSION}_PUBLIC" ]; then
+          if [ ! -x "$cache/ghidra_${GHIDRA_VERSION}_PUBLIC/Ghidra/Features/Decompiler/os/linux_x86_64/decompile" ]; then
             curl -fsSL "$url" -o "$cache/ghidra.zip"
             unzip -q "$cache/ghidra.zip" -d "$cache"
           fi
-          echo "GHIDRA_INSTALL_DIR=$cache/ghidra_${GHIDRA_VERSION}_PUBLIC" \
-            >> "$GITHUB_ENV"
-
-      - name: Select a JDK Ghidra accepts
-        run: |
-          set -eu
-          # Ghidra 12 wants JDK 21 or newer. The images ship several; pick the
-          # newest one that exists rather than assuming a variable name.
-          for v in 25 21 17; do
-            if home=$(/usr/libexec/java_home -v "$v" 2>/dev/null); then
-              echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
-              echo "using $home"
-              break
-            fi
-          done
-          java -version
+          test -x "$cache/ghidra_${GHIDRA_VERSION}_PUBLIC/Ghidra/Features/Decompiler/os/linux_x86_64/decompile"
+          echo "GHIDRA_INSTALL_DIR=$cache/ghidra_${GHIDRA_VERSION}_PUBLIC" >> "$GITHUB_ENV"
 
       - name: Decompile the lock machinery
         env:
