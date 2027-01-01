@@ -47,6 +47,8 @@ $ python -m dff.cli sptm model --macho out/24A446/sptm.t8101.release.bin --json 
 `ipsw corpus` pulls `Firmware/sptm.t8101.release.im4p`,
 `Firmware/txm.iphoneos.release.im4p` and one boot device tree, decodes each to
 `.bin`, and skips the ones a build does not ship (24A5390f has no TXM member).
+Only release builds resolve through `api.ipsw.me`; for a beta, pass the IPSW URL
+with `ipsw fetch --url` instead of `--build`.
 
 On CI, run the `Firmware analysis` workflow with a device and a list of builds.
 It writes the same tree to `out/` and uploads it as an artifact named after the

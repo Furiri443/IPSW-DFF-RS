@@ -17,8 +17,8 @@ on:
         default: iPhone13,2
         required: false
       builds:
-        description: Space-separated build ids
-        default: 24A5390f 24A446
+        description: Space-separated build ids (release builds only; a beta needs its IPSW URL)
+        default: 24A446
         required: false
       devicetree:
         description: DeviceTree variant (d53gap for iPhone13,2 / d53pap for 13,3)
@@ -53,7 +53,7 @@ jobs:
       - id: matrix
         env:
           MACHINE: ${{ inputs.machine || 'iPhone13,2' }}
-          BUILDS: ${{ inputs.builds || '24A5390f 24A446' }}
+          BUILDS: ${{ inputs.builds || '24A446' }}
           DEVICETREE: ${{ inputs.devicetree || 'd53gap' }}
         run: |
           set -eu
