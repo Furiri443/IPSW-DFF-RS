@@ -1,0 +1,126 @@
+# Decompile the monitor where an engine can open it.
+#
+# `dff/rea.py` traces the strings SPTM uses to name its own lock machinery and
+# decompiles the functions that reference them. That work needs a Mach-O
+# disassembler, and the workspace host is Windows, where none of REA's engines
+# will open an arm64 Mach-O: the native inspector is macOS-only, the Ghidra
+# provider there accepts PE, and Hopper does not run. A macOS runner has the
+# same corpus this repo already decodes, so the decompilation happens there and
+# comes back as an artifact.
+#
+# Manual only: it downloads a 540 MB Ghidra and analyses a whole __text, which
+# is not worth doing on every push.
+name: Monitor decompilation
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Release build id
+        default: "24A446"
+        required: false
+      machine:
+        description: Device whose SPTM to read
+        default: iPhone13,2
+        required: false
+      needles:
+        description: Space-separated strings to trace (blank for the CTRR defaults)
+        default: ""
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CYANIDE_REPO: Furiri443/Cyanide-terminus
+  CYANIDE_REF: main
+  GHIDRA_VERSION: 12.1.4
+  GHIDRA_BUILD: 20260921
+  REA_VERSION: 6.7.0
+
+jobs:
+  decompile:
+    # The Intel image: Ghidra ships a macOS x86_64 launcher, nothing here
+    # installs Homebrew formulae, and the queue is shorter than arm64's.
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out the decoder tools
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CYANIDE_REPO }}
+          ref: ${{ env.CYANIDE_REF }}
+          path: cyanide
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: |
+          set -eu
+          python -m pip install --upgrade pip capstone
+          python -m pip install lzfse || python -m pip install --no-binary :all: lzfse
+
+      - name: Fetch the SPTM member
+        env:
+          MACHINE: ${{ inputs.machine }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          set -eu
+          export CYANIDE_TOOLS="$PWD/cyanide/tools"
+          python -m dff.cli ipsw fetch --machine "$MACHINE" --build "$BUILD" \
+            --member Firmware/sptm.t8101.release.im4p -o "out/$BUILD"
+
+      - name: Install Ghidra
+        run: |
+          set -eu
+          cache="$RUNNER_TOOL_CACHE/ghidra"
+          mkdir -p "$cache"
+          url="https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_${GHIDRA_VERSION}_build/ghidra_${GHIDRA_VERSION}_PUBLIC_${GHIDRA_BUILD}.zip"
+          if [ ! -d "$cache/ghidra_${GHIDRA_VERSION}_PUBLIC" ]; then
+            curl -fsSL "$url" -o "$cache/ghidra.zip"
+            unzip -q "$cache/ghidra.zip" -d "$cache"
+          fi
+          echo "GHIDRA_INSTALL_DIR=$cache/ghidra_${GHIDRA_VERSION}_PUBLIC" \
+            >> "$GITHUB_ENV"
+
+      - name: Select a JDK Ghidra accepts
+        run: |
+          set -eu
+          # Ghidra 12 wants JDK 21 or newer. The images ship several; pick the
+          # newest one that exists rather than assuming a variable name.
+          for v in 25 21 17; do
+            if home=$(/usr/libexec/java_home -v "$v" 2>/dev/null); then
+              echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
+              echo "using $home"
+              break
+            fi
+          done
+          java -version
+
+      - name: Decompile the lock machinery
+        env:
+          BUILD: ${{ inputs.build }}
+          NEEDLES: ${{ inputs.needles }}
+        run: |
+          set -eu
+          export REA_COMMAND="npx -y rea-agents@${REA_VERSION}"
+          bin=$(ls "out/$BUILD"/sptm.*.release.bin | head -1)
+          args=""
+          for needle in $NEEDLES; do
+            args="$args --needle $needle"
+          done
+          # A single untraced string is a result, not a failure: the report says
+          # which ones had no code reference so the gaps stay visible.
+          python -m dff.rea --binary "$bin" --out "out/$BUILD/rea" --json $args \
+            || echo "::warning title=REA::some strings had no code reference"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rea-${{ inputs.build }}
+          path: out/${{ inputs.build }}/rea
+          if-no-files-found: warn
