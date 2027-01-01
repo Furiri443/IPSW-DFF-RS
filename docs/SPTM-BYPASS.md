@@ -117,6 +117,33 @@ So the flag is not a cache of hardware state; it is the *only* thing that can
 stop the CTRR code, and it means "the kernel said not to enable this" — for
 SPTM's own read-only region, for TXM's, and for the AMCC apertures alike.
 
+The decompiled form of the same function says the same thing and adds one write
+the disassembly ordering hid. `dff.rea` on the Linux runner returns:
+
+```c
+iVar8 = DTFindProperty(local_68, "kernel-ctrr-to-be-enabled", &local_70, &local_78, …);
+if (iVar8 != 1) goto LAB_fffffff0270b2628;
+if ((int)local_78 != 4) {
+    FUN_fffffff0270ee4a0("%s: unexpected size %xu for bool property 'kernel-ctrr-to-be-enabled'");
+}
+DAT_fffffff0270905e0 = *local_70 == 0;
+if (*local_70 == 0) {
+    DAT_fffffff027090499 = 7;
+    DAT_fffffff02709049a = 0xd;
+}
+…
+LAB_fffffff0270b2628:
+DAT_fffffff0270905e0 = false;
+```
+
+Two things to take from this beyond confirmation. The gate is set from
+`value == 0` in one instruction, so "0 means do not enable" is not an inference
+about a compare — it is the expression. And when the kernel does disable CTRR,
+the monitor also writes `7` and `0xd` to `0xfffffff027090499`/`…049a`, which is
+state that exists only on that path; the absent-property path writes neither.
+A wrong-sized property is fatal here too, which matters for 2.3: absence is
+survivable, a present-but-malformed property is not.
+
 ### 2.2 What the resolver requires
 
 `ctrr_amcc_find_lock_group_data` (`0xfffffff0270be1b8`), in order:
@@ -131,10 +158,32 @@ SPTM's own read-only region, for TXM's, and for the AMCC apertures alike.
 0x…0be26c  cmp  w8, #4           ; the count must be exactly one u32
 ```
 
-and the family also asks for `aperture-phys-addr`, `plane-count`, `stride`,
-`lock-type`, `lock-group`, `memcache-enable`, `early-memcache-enable` and
-`force-flush-offset`. Nine property names, all present in the monitor text. The
-tree is the input.
+The decompilation lists the property names without having to guess which string
+belongs to which getter — each one is a literal argument:
+
+| property | size | what the resolver does if it is missing |
+| --- | --- | --- |
+| `aperture-count` | u32 | fatal, `"Could not find required property"`; also fatal if `> 0x10` |
+| `aperture-size` | u32 | fatal if `aperture-count != 0` and this is absent or 0 |
+| `plane-count` | u32 | fatal; also fatal if `> 0x80` |
+| `plane-stride` | u32 | fatal when `plane-count > 1` |
+| `aperture-phys-addr` | `aperture-count * 8` | fatal, `"%s: %s missing required %s"` |
+| `cache-status` | — | optional: `FUN_fffffff0270be6f8(uVar1, dest, "cache-status", 1, 1)` takes its own defaults instead of the fatal lookup |
+
+Note that the block is guarded by a latch, not by the gate byte:
+
+```c
+if ((DAT_fffffff0270f9158 & 1) != 0) { return; }
+```
+
+so a second call is a no-op, and the first call is the one that either fills the
+globals at `0xfffffff0270f9068`.. or halts.
+
+The rest of the family - `ctrr_dt_get_memcache_enable_status` and the raw AMCC
+reader - asks for `memcache-enable`, `early-memcache-enable`, `force-flush-offset`,
+`lock-type` and `lock-group`. Those five are the *other* half of the description
+and are named in their own functions; the six above are the ones this resolver
+cannot proceed without.
 
 ### 2.3 What the A14 tree supplies
 
@@ -142,12 +191,17 @@ The names are in the payload; none of the properties is. This is a byte scan of
 the decoded ADT, so the flat-stream pairing caveat in §3 does not apply:
 
 ```
-$ python tools/adt/scan.py DeviceTree.d53gap.adt
+$ python tools/adt/scan.py DeviceTree.d53gap.adt \
+    aperture-count aperture-size plane-count plane-stride aperture-phys-addr \
+    cache-status lock-type lock-group memcache-enable early-memcache-enable \
+    force-flush-offset kernel-ctrr-to-be-enabled lock-regs amcc
 DeviceTree.d53gap.adt  255496 bytes
   aperture-count             count=0
-  aperture-phys-addr         count=0
+  aperture-size              count=0
   plane-count                count=0
-  stride                     count=0
+  plane-stride               count=0
+  aperture-phys-addr         count=0
+  cache-status               count=0
   lock-type                  count=0
   lock-group                 count=0
   memcache-enable            count=0
@@ -156,12 +210,33 @@ DeviceTree.d53gap.adt  255496 bytes
   kernel-ctrr-to-be-enabled  count=0
   lock-regs                  count=1   0x54e4
   amcc                       count=5   0x5544 0x55a0 0x5600 0x5660 0x56c0
-  amcc-ctrr-a                count=1   0x55a0
-  amcc-ctrr-b                count=1   0x5600
-  amcc-ctrr-c                count=1   0x5660
-  amcc-ctrr-d                count=1   0x56c0
-10 of 16 absent from this payload
+12 of 14 absent from this payload
 ```
+
+A count of zero is only meaningful if the same scan can return a non-zero for a
+property this tree does have, and it can. The SART reader
+(`0xfffffff0270c0804`) is the control: it is the family that *does* run on A14,
+and its mandatory property is there.
+
+```
+$ python tools/adt/scan.py DeviceTree.d53gap.adt \
+    sart-version sart-ans 'sart,coastguard' sart-throttle-version \
+    sart-throttle-offset sart-throttle-disable power-canary-offset
+  sart-version               count=1   0x17fdc
+  sart-ans                   count=1   0x18148
+  sart,coastguard            count=1   0x1804c
+  sart-throttle-version      count=0
+  sart-throttle-offset       count=0
+  sart-throttle-disable      count=0
+  power-canary-offset        count=0
+4 of 7 absent from this payload
+```
+
+So the scanner finds properties when they exist, finds node names when they
+exist, and returns zero for the AMCC set because the AMCC set is not there. And
+the four absent SART entries are exactly the ones the reader treats as optional -
+`sart-throttle-version`, `-offset`, `-disable` and `power-canary-offset` all have
+`else` branches that supply a default, which is why a tree without them boots.
 
 `lock-regs` appears exactly once, and it is the value of a `name` property —
 a node, not a key. The element stream around it, read straight out of the blob:
@@ -305,7 +380,7 @@ that.
 | # | question | state |
 | --- | --- | --- |
 | 1 | How do `iommu-present` / `maciommu-parent` bind the internal DARTs to their masters? | **open, static.** The flat stream pairs some of those keys with the wrong node; either tighten the name heuristic in `dff dart map` or read the bindings from the live IORegistry on device, where they are already resolved |
-| 2 | Are the AMCC/CTRR properties really absent? | **closed for 24A446 / d53gap** by the byte scan in §2.3 — nine property names, zero occurrences, no parsing involved. Still to do: the same scan over `d53pap` (iPhone13,3), 24A5390f and 24A437, which the CI job runs per build |
+| 2 | Are the AMCC/CTRR properties really absent? | **closed for 24A446 / d53gap** by the byte scan in §2.3 — twelve property names, zero occurrences, no parsing involved, with the SART family as a positive control. Still to do: the same scan over `d53pap` (iPhone13,3), 24A5390f and 24A437, which the CI job runs per build |
 | 3 | Which lock group does each aperture belong to? | **closed, with a negative answer.** None: the resolver never runs on A14 (§2.4). The measurement that would confirm it is to watch for the `sptm_determine_kernel_ctrr` dispatch id in the kernel's SPTM call trace on device; a hit would halt the monitor, so its absence is observable |
 | 4 | Does `kernel-ctrr-to-be-enabled` come up set on A14? | **answered statically.** The property is not in the boot tree, so the gate byte is written 0 by `0xfffffff0270b262c`; the value the kernel reads is this same tree |
 | 5 | Do DART register writes from EL1 fault? | **open, needs hardware.** The windows are mapped (§4), so this is a two-device experiment: write a translation, watch for `VIOLATION_T8020_DART_*` in the SPTM log |
@@ -327,3 +402,18 @@ or run the `Firmware analysis` workflow and download the artifact for the
 build. `docs/a14-24A446-dart.md` is the output of the `dt map` line for
 24A446, committed so the numbers in §2–§4 can be read without running
 anything.
+
+The decompiled listings quoted in §2.1 and §2.2 come from the
+`Monitor decompilation` workflow, which runs `dff.rea` on a Linux runner because
+that is the only host in reach with a working Ghidra native decompiler:
+
+```console
+$ gh workflow run rea.yml -f build=24A446 -f machine=iPhone13,2
+$ gh run download <run> -n rea-24A446 -D out/24A446/rea
+```
+
+`dff.rea` resolves `adrp`/`add` pairs itself rather than asking the analyser for
+xrefs - the import is stripped, so there are no references to report and the
+first version traced strings to their own addresses. It then decompiles the
+function that owns each site: six of six needles here, seven functions, with
+`__text` at `0xfffffff027098000` and 370 `pacibsp` prologues.
