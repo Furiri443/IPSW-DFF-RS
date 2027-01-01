@@ -59,6 +59,14 @@ jobs:
           path: cyanide
           submodules: false
 
+      # Every step that imports dff needs the tools, not just the one that
+      # fetches the firmware.  `env.py` looks for a sibling checkout and the
+      # checkout above is *inside* this repo, so it has to be named: the first
+      # attempt exported this in the fetch step alone and the decompile step
+      # died on ToolsNotFound before it ever reached the analyser.
+      - name: Point the package at the tools
+        run: echo "CYANIDE_TOOLS=$PWD/cyanide/tools" >> "$GITHUB_ENV"
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -79,7 +87,6 @@ jobs:
           BUILD: ${{ inputs.build }}
         run: |
           set -eu
-          export CYANIDE_TOOLS="$PWD/cyanide/tools"
           python -m dff.cli ipsw fetch --machine "$MACHINE" --build "$BUILD" \
             --member Firmware/sptm.t8101.release.im4p -o "out/$BUILD"
 
@@ -109,9 +116,14 @@ jobs:
             args="$args --needle $needle"
           done
           # A single untraced string is a result, not a failure: the report says
-          # which ones had no code reference so the gaps stay visible.
+          # which ones had no code reference so the gaps stay visible. A missing
+          # report is a failure, though - the last run exited through the `||`
+          # with a traceback and the job still went green.
           python -m dff.rea --binary "$bin" --out "out/$BUILD/rea" --json $args \
             || echo "::warning title=REA::some strings had no code reference"
+          test -f "out/$BUILD/rea/decompilation.md" || {
+            echo "::error title=REA::no report was produced"; exit 1; }
+          head -60 "out/$BUILD/rea/decompilation.md"
 
       - uses: actions/upload-artifact@v4
         if: always()
