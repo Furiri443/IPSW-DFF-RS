@@ -170,7 +170,30 @@ belongs to which getter — each one is a literal argument:
 | `aperture-phys-addr` | `aperture-count * 8` | fatal, `"%s: %s missing required %s"` |
 | `cache-status` | — | optional: `FUN_fffffff0270be6f8(uVar1, dest, "cache-status", 1, 1)` takes its own defaults instead of the fatal lookup |
 
-Note that the block is guarded by a latch, not by the gate byte:
+Those six describe the *apertures*. The function then looks up one more child node
+and reads the description of the one lock group the monitor knows about by name:
+
+```c
+iVar2 = FUN_fffffff0270b0b08(gDeviceTree, uVar1, "amcc-ctrr-a", &local_58);
+if (iVar2 != 1) { FUN_fffffff0270ee4a0("%s: /chosen/lock-regs/%s/%s not found"); }
+iVar2 = FUN_fffffff0270b0d20(local_58, "page-size-shift", &local_48, &local_4c, …);
+if (iVar2 != 1) goto <fatal>;
+DAT_fffffff0270f9110 = *local_48;
+FUN_fffffff0270be6f8(uVar1, &DAT_fffffff0270f9114, "lower-limit", 1, 0);
+FUN_fffffff0270be6f8(uVar1, &DAT_fffffff0270f9120, "upper-limit", 1, 0);
+FUN_fffffff0270be6f8(uVar1, &DAT_fffffff0270f9144, "lock", 1, 1);
+FUN_fffffff0270be6f8(uVar1, &DAT_fffffff0270f912c, "enable", 0, 1);
+FUN_fffffff0270be6f8(uVar1, &DAT_fffffff0270f9138, "write-disable", 0, 1);
+DAT_fffffff0270f9158 = 1;
+```
+
+`page-size-shift` is fatal if absent; `lower-limit` and `upper-limit` — the region
+the group would lock — default through the helper, as do `lock`, `enable` and
+`write-disable`. That is worth reading twice: the resolver can complete without
+ever learning *what region* to protect, which is only safe because the caller that
+would use it never runs on A14.
+
+Note also that the block is guarded by a latch, not by the gate byte:
 
 ```c
 if ((DAT_fffffff0270f9158 & 1) != 0) { return; }
@@ -179,38 +202,75 @@ if ((DAT_fffffff0270f9158 & 1) != 0) { return; }
 so a second call is a no-op, and the first call is the one that either fills the
 globals at `0xfffffff0270f9068`.. or halts.
 
-The rest of the family - `ctrr_dt_get_memcache_enable_status` and the raw AMCC
-reader - asks for `memcache-enable`, `early-memcache-enable`, `force-flush-offset`,
-`lock-type` and `lock-group`. Those five are the *other* half of the description
-and are named in their own functions; the six above are the ones this resolver
-cannot proceed without.
+An earlier pass listed `lock-type`, `lock-group` and `memcache-enable` among the
+required names. They are not property names: they are fragments of the *function*
+names `ctrr_dt_get_lock_type`, `ctrr_dt_get_lock_group` and
+`ctrr_dt_get_memcache_enable_status`, read out of the string table without the
+decompilation to say which string is an argument. The two properties that belong
+to the memcache half are `early-memcache-enable` and `force-flush-offset`, both
+read by their own readers.
 
 ### 2.3 What the A14 tree supplies
 
-The names are in the payload; none of the properties is. This is a byte scan of
-the decoded ADT, so the flat-stream pairing caveat in §3 does not apply:
+None of the names in 2.2 is a property in the payload. This is a byte scan of the
+decoded ADT, so the flat-stream pairing caveat in §3 does not apply — and the scan
+now also asks whether a hit is a *whole name element* (`u32 length`, the string,
+its NUL), because `lock` and `enable` are ordinary substrings as well as plausible
+keys:
 
 ```
-$ python tools/adt/scan.py DeviceTree.d53gap.adt \
-    aperture-count aperture-size plane-count plane-stride aperture-phys-addr \
-    cache-status lock-type lock-group memcache-enable early-memcache-enable \
-    force-flush-offset kernel-ctrr-to-be-enabled lock-regs amcc
+$ python tools/adt/scan.py DeviceTree.d53gap.adt
 DeviceTree.d53gap.adt  255496 bytes
-  aperture-count             count=0
-  aperture-size              count=0
-  plane-count                count=0
-  plane-stride               count=0
-  aperture-phys-addr         count=0
-  cache-status               count=0
-  lock-type                  count=0
-  lock-group                 count=0
-  memcache-enable            count=0
-  early-memcache-enable      count=0
-  force-flush-offset         count=0
-  kernel-ctrr-to-be-enabled  count=0
-  lock-regs                  count=1   0x54e4
-  amcc                       count=5   0x5544 0x55a0 0x5600 0x5660 0x56c0
-12 of 14 absent from this payload
+  name                       bytes     whole-element
+  aperture-count             count=0   element=0
+  aperture-size              count=0   element=0
+  plane-count                count=0   element=0
+  plane-stride               count=0   element=0
+  aperture-phys-addr         count=0   element=0
+  cache-status               count=0   element=0
+  page-size-shift            count=0   element=0
+  lower-limit                count=0   element=0
+  upper-limit                count=0   element=0
+  lock                       count=97  element=0
+  enable                     count=57  element=0
+  write-disable              count=0   element=0
+  early-memcache-enable      count=0   element=0
+  force-flush-offset         count=0   element=0
+  kernel-ctrr-to-be-enabled  count=0   element=0
+  lock-regs                  count=1   element=1   0x54e4
+  amcc                       count=5   element=1   0x5544
+  amcc-ctrr-a                count=1   element=1   0x55a0
+  amcc-ctrr-b                count=1   element=1   0x5600
+  amcc-ctrr-c                count=1   element=1   0x5660
+  amcc-ctrr-d                count=1   element=1   0x56c0
+15 of 21 absent as an element in this payload
+```
+
+`lock` appearing 97 times and being a property name zero times is the sharpest
+line in the table: the tree does not describe a lock anywhere, under any node.
+The same scan over the four A14 trees in reach — both machines, both builds — is
+identical apart from the offsets:
+
+| build | machine | tree | CTRR properties present |
+| --- | --- | --- | --- |
+| 24A446 | iPhone13,2 | `d53gap`, 255,496 B | none of the 15 |
+| 24A446 | iPhone13,3 | `d53pap`, 255,632 B | none of the 15 |
+| 24A5390f | iPhone13,2 | `d53gap`, 255,500 B | none of the 15 |
+| 24A5390f | iPhone13,3 | `d53pap`, 255,636 B | none of the 15 |
+
+The six node names are present in all four, each carrying an `AAPL,phandle` and
+nothing else, phandles `0xa`..`0xf`:
+
+```
+000054e0  value        10  'lock-regs'
+000054f0  name      AAPL,phandle
+00005510  value         4  0xa
+...
+00005540  value         5  'amcc'
+0000556c  value         4  0xb
+...
+0000559c  value        12  'amcc-ctrr-a'
+000055cc  value         4  0xc
 ```
 
 A count of zero is only meaningful if the same scan can return a non-zero for a
@@ -222,21 +282,28 @@ and its mandatory property is there.
 $ python tools/adt/scan.py DeviceTree.d53gap.adt \
     sart-version sart-ans 'sart,coastguard' sart-throttle-version \
     sart-throttle-offset sart-throttle-disable power-canary-offset
-  sart-version               count=1   0x17fdc
-  sart-ans                   count=1   0x18148
-  sart,coastguard            count=1   0x1804c
-  sart-throttle-version      count=0
-  sart-throttle-offset       count=0
-  sart-throttle-disable      count=0
-  power-canary-offset        count=0
-4 of 7 absent from this payload
+  sart-version               count=1   element=0
+  sart-ans                   count=1   element=1   0x18148
+  sart,coastguard            count=1   element=1   0x1804c
+  sart-throttle-version      count=0   element=0
+  sart-throttle-offset       count=0   element=0
+  sart-throttle-disable      count=0   element=0
+  power-canary-offset        count=0   element=0
+5 of 7 absent as an element in this payload
 ```
 
-So the scanner finds properties when they exist, finds node names when they
-exist, and returns zero for the AMCC set because the AMCC set is not there. And
-the four absent SART entries are exactly the ones the reader treats as optional -
-`sart-throttle-version`, `-offset`, `-disable` and `power-canary-offset` all have
-`else` branches that supply a default, which is why a tree without them boots.
+`sart-version` is the instructive row. The bytes are there, but the four bytes
+before them are zero rather than a length prefix, so this offset is one of the
+places where the flat stream does not frame cleanly — which is exactly the
+ambiguity the byte count exists to sidestep, and where the element test is a
+bonus rather than the evidence. For the CTRR question nothing rests on it: every
+one of the fifteen names has zero occurrences *as bytes*, so there is no framing
+question to have an opinion about.
+
+And the four absent SART entries are exactly the ones the reader treats as
+optional - `sart-throttle-version`, `-offset`, `-disable` and
+`power-canary-offset` all have `else` branches that supply a default, which is
+why a tree without them boots.
 
 `lock-regs` appears exactly once, and it is the value of a `name` property —
 a node, not a key. The element stream around it, read straight out of the blob:
